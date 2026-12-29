@@ -89,6 +89,28 @@
     color: #86efac;
     background: rgba(34, 197, 94, 0.14);
   }
+  .shuttle-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: #fde047;
+    font-variant-numeric: tabular-nums;
+    display: none;
+    white-space: nowrap;
+  }
+  .shuttle-badge.active {
+    display: inline-block;
+    border-color: rgba(250, 204, 21, 0.55);
+    background: rgba(250, 204, 21, 0.12);
+  }
+  .shuttle-badge.rev {
+    color: #fca5a5;
+    border-color: rgba(239, 68, 68, 0.55);
+    background: rgba(239, 68, 68, 0.14);
+  }
   .stage.dragover {
     outline: 2px dashed var(--accent);
     outline-offset: -8px;
@@ -490,12 +512,13 @@
       </div>
 
       <div class="btn-row">
-        <button type="button" id="back-btn" title="后退 1 秒 [J]（Shift+J 逐帧）">后退 [J]</button>
-        <button type="button" id="play-btn">播放 [K]</button>
-        <button type="button" id="fwd-btn" title="前进 1 秒 [L]（Shift+L 逐帧）">前进 [L]</button>
+        <button type="button" id="back-btn" title="倒放倍速 [J]：连按 -1x / -2x / -4x / -8x">倒放 [J]</button>
+        <button type="button" id="play-btn" title="暂停/停止 [K] · 播放/暂停 [Space]">播放 [K]</button>
+        <button type="button" id="fwd-btn" title="正放倍速 [L]：连按 1x / 2x / 4x / 8x">倍速 [L]</button>
         <button type="button" id="set-in-btn">设起点 [I]</button>
         <button type="button" id="set-out-btn">设终点 [O]</button>
         <button type="button" id="preview-btn">预览选区 [P]</button>
+        <span class="shuttle-badge" id="shuttle-badge"></span>
         <span class="time-readout" id="time-readout">0.0s / 0.0s</span>
 
         <div class="io-inputs">
@@ -568,6 +591,7 @@
   const playBtn = document.getElementById('play-btn');
   const fwdBtn = document.getElementById('fwd-btn');
   const focusPill = document.getElementById('focus-pill');
+  const shuttleBadge = document.getElementById('shuttle-badge');
   const setInBtn = document.getElementById('set-in-btn');
   const setOutBtn = document.getElementById('set-out-btn');
   const previewBtn = document.getElementById('preview-btn');
@@ -598,6 +622,14 @@
   let comments = [];
   let dragMode = null; // 'seek' | 'in' | 'out' | null
   let copyTimer = null;
+
+  // Classic NLE J-K-L shuttle state
+  const SHUTTLE_SPEEDS = [1, 2, 4, 8];
+  let shuttleDir = 0; // -1: reverse, 0: stopped/normal, 1: forward shuttle
+  let shuttleIdx = 0;
+  let shuttleRaf = null;
+  let shuttleLastTs = 0;
+  let shuttleSlow = false;
 
   function storageKey() {
     return 'io_review_comments_v1::' + currentVideoKey;
@@ -673,7 +705,112 @@
     const pct = dur > 0 ? clamp((cur / dur) * 100, 0, 100) : 0;
     tlPlayhead.style.left = pct + '%';
     timeReadout.textContent = `${cur.toFixed(1)}s / ${dur.toFixed(1)}s`;
-    playBtn.textContent = player.paused ? '播放 [K]' : '暂停 [K]';
+    const isMoving = !player.paused || shuttleDir === -1;
+    playBtn.textContent = isMoving ? '暂停 [K]' : '播放 [K]';
+    if (shuttleDir === -1) {
+      const spd = SHUTTLE_SPEEDS[shuttleIdx];
+      shuttleBadge.textContent = `◀ -${spd}x`;
+      shuttleBadge.className = 'shuttle-badge active rev';
+    } else if (shuttleDir === 1) {
+      const spd = shuttleSlow ? 0.5 : SHUTTLE_SPEEDS[shuttleIdx];
+      shuttleBadge.textContent = `▶ ${spd}x`;
+      shuttleBadge.className = 'shuttle-badge active';
+    } else {
+      shuttleBadge.textContent = '';
+      shuttleBadge.className = 'shuttle-badge';
+    }
+  }
+
+  function stopShuttle(resetRate = true) {
+    if (shuttleRaf !== null) {
+      cancelAnimationFrame(shuttleRaf);
+      shuttleRaf = null;
+    }
+    shuttleDir = 0;
+    shuttleIdx = 0;
+    shuttleSlow = false;
+    shuttleLastTs = 0;
+    if (resetRate) {
+      player.playbackRate = parseFloat(speedSelect.value) || 1;
+    }
+  }
+
+  function reverseTick(now) {
+    if (shuttleDir !== -1) return;
+    if (!shuttleLastTs) shuttleLastTs = now;
+    const dt = Math.min(0.1, (now - shuttleLastTs) / 1000);
+    shuttleLastTs = now;
+    const spd = SHUTTLE_SPEEDS[shuttleIdx];
+    const next = (player.currentTime || 0) - dt * spd;
+    if (next <= 0) {
+      player.currentTime = 0;
+      stopShuttle(true);
+      syncPlayhead();
+      return;
+    }
+    player.currentTime = next;
+    syncPlayhead();
+    shuttleRaf = requestAnimationFrame(reverseTick);
+  }
+
+  function shuttleReverse() {
+    if (!currentVideoKey) {
+      fileInput.click();
+      return;
+    }
+    previewingRange = false;
+    shuttleSlow = false;
+    player.pause();
+    if (shuttleDir === -1) {
+      shuttleIdx = Math.min(SHUTTLE_SPEEDS.length - 1, shuttleIdx + 1);
+    } else {
+      shuttleDir = -1;
+      shuttleIdx = 0;
+    }
+    shuttleLastTs = 0;
+    if (shuttleRaf !== null) cancelAnimationFrame(shuttleRaf);
+    shuttleRaf = requestAnimationFrame(reverseTick);
+    syncPlayhead();
+  }
+
+  function shuttleForward(slow = false) {
+    if (!currentVideoKey) {
+      fileInput.click();
+      return;
+    }
+    previewingRange = false;
+    if (shuttleRaf !== null) {
+      cancelAnimationFrame(shuttleRaf);
+      shuttleRaf = null;
+    }
+    shuttleLastTs = 0;
+    if (slow) {
+      shuttleDir = 1;
+      shuttleSlow = true;
+      shuttleIdx = 0;
+      try { player.playbackRate = 0.5; } catch {}
+    } else if (shuttleDir === 1 && !shuttleSlow && !player.paused) {
+      shuttleIdx = Math.min(SHUTTLE_SPEEDS.length - 1, shuttleIdx + 1);
+      try { player.playbackRate = SHUTTLE_SPEEDS[shuttleIdx]; } catch {}
+    } else {
+      shuttleDir = 1;
+      shuttleSlow = false;
+      shuttleIdx = 0;
+      try { player.playbackRate = SHUTTLE_SPEEDS[0]; } catch {}
+    }
+    player.play().catch(() => {});
+    syncPlayhead();
+  }
+
+  function shuttleStop() {
+    if (!currentVideoKey) {
+      fileInput.click();
+      return;
+    }
+    previewingRange = false;
+    stopShuttle(true);
+    player.pause();
+    syncPlayhead();
   }
 
   function updateFocusUI(mode) {
@@ -707,6 +844,7 @@
       return;
     }
     previewingRange = false;
+    stopShuttle(false);
     player.currentTime = clamp((player.currentTime || 0) + delta, 0, maxTime());
     syncPlayhead();
   }
@@ -897,6 +1035,7 @@
       outTime = tmp;
     }
     previewingRange = false;
+    stopShuttle(true);
     player.pause();
     syncIOUI();
     syncPlayhead();
@@ -909,9 +1048,14 @@
       return;
     }
     previewingRange = false;
-    if (player.paused) {
+    if (shuttleDir === -1) {
+      stopShuttle(true);
+      player.pause();
+    } else if (player.paused) {
+      stopShuttle(true);
       player.play().catch(() => {});
     } else {
+      stopShuttle(true);
       player.pause();
     }
     syncPlayhead();
@@ -923,6 +1067,7 @@
       return;
     }
     previewingRange = true;
+    stopShuttle(true);
     player.currentTime = inTime;
     player.play().catch(() => {});
     syncPlayhead();
@@ -941,6 +1086,7 @@
     inTime = 0;
     outTime = 3;
     previewingRange = false;
+    stopShuttle(true);
     player.src = objectUrl;
     player.playbackRate = parseFloat(speedSelect.value) || 1;
     loadComments();
@@ -1026,7 +1172,9 @@
     fileInput.value = '';
   });
   speedSelect.addEventListener('change', () => {
+    stopShuttle(false);
     player.playbackRate = parseFloat(speedSelect.value) || 1;
+    syncPlayhead();
   });
 
   // Drag & drop video onto stage
@@ -1061,6 +1209,7 @@
     dragMode = 'seek';
     timeline.setPointerCapture(e.pointerId);
     previewingRange = false;
+    stopShuttle(false);
     player.currentTime = timeFromPointer(e.clientX);
     syncPlayhead();
   });
@@ -1080,9 +1229,9 @@
   });
   window.addEventListener('pointerup', () => { dragMode = null; });
 
-  backBtn.addEventListener('click', () => seekBy(-1));
+  backBtn.addEventListener('click', shuttleReverse);
   playBtn.addEventListener('click', togglePlay);
-  fwdBtn.addEventListener('click', () => seekBy(1));
+  fwdBtn.addEventListener('click', () => shuttleForward(false));
   setInBtn.addEventListener('click', setInPoint);
   setOutBtn.addEventListener('click', setOutPoint);
   previewBtn.addEventListener('click', previewSelection);
@@ -1158,15 +1307,18 @@
     if (e.code === 'KeyQ' && !e.ctrlKey && !e.metaKey && !e.altKey) {
       e.preventDefault();
       focusCommentMode();
-    } else if (e.code === 'KeyK' || e.code === 'Space') {
+    } else if (e.code === 'KeyK') {
+      e.preventDefault();
+      shuttleStop();
+    } else if (e.code === 'Space') {
       e.preventDefault();
       togglePlay();
     } else if (e.code === 'KeyJ') {
       e.preventDefault();
-      seekBy(e.shiftKey ? -1 / 30 : -1);
+      shuttleReverse();
     } else if (e.code === 'KeyL') {
       e.preventDefault();
-      seekBy(e.shiftKey ? 1 / 30 : 1);
+      shuttleForward(e.shiftKey);
     } else if (e.code === 'KeyI') {
       e.preventDefault();
       setInPoint();
